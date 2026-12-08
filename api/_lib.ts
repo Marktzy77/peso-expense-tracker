@@ -1,5 +1,11 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { del as blobDel, head as blobHead, put as blobPut } from '@vercel/blob';
+
+// NOTE: @vercel/blob is loaded lazily (see blobSdk()) instead of at module
+// top level. A static import here made every API route crash with
+// FUNCTION_INVOCATION_FAILED on Vercel when the Blob SDK could not load
+// in the serverless runtime — even routes like /api/auth/me that never
+// touch Blob. Lazy loading keeps config/me/register working (returning
+// blobConfigured:false / 503) when Blob is unavailable.
 
 // ---------------------------------------------------------------------------
 // Config — all secrets come from environment variables. Nothing is hard-coded
@@ -100,9 +106,19 @@ export function getSessionUserId(req: Request): string | null {
 // ---------------------------------------------------------------------------
 export const BLOB_OPTS = CFG.blobToken ? { token: CFG.blobToken } : {};
 
-export async function blobRead<T>(pathname: string): Promise<T | null> {
+async function blobSdk(): Promise<typeof import('@vercel/blob') | null> {
   try {
-    const meta = await blobHead(pathname, BLOB_OPTS as never);
+    return await import('@vercel/blob');
+  } catch {
+    return null;
+  }
+}
+
+export async function blobRead<T>(pathname: string): Promise<T | null> {
+  const sdk = await blobSdk();
+  if (!sdk) return null;
+  try {
+    const meta = await sdk.head(pathname, BLOB_OPTS as never);
     const res = await fetch(meta.url);
     if (!res.ok) return null;
     return (await res.json()) as T;
@@ -113,7 +129,9 @@ export async function blobRead<T>(pathname: string): Promise<T | null> {
 }
 
 export async function blobWrite(pathname: string, data: unknown): Promise<void> {
-  await blobPut(pathname, JSON.stringify(data), {
+  const sdk = await blobSdk();
+  if (!sdk) throw new Error('Cloud storage is not connected yet.');
+  await sdk.put(pathname, JSON.stringify(data), {
     access: 'public',
     addRandomSuffix: false,
     allowOverwrite: true,
@@ -123,16 +141,33 @@ export async function blobWrite(pathname: string, data: unknown): Promise<void> 
 }
 
 export async function blobDelete(pathname: string): Promise<void> {
+  const sdk = await blobSdk();
+  if (!sdk) return;
   try {
-    await blobDel(pathname, BLOB_OPTS as never);
+    await sdk.del(pathname, BLOB_OPTS as never);
   } catch {
     /* already gone */
   }
 }
 
 export async function blobConfigured(): Promise<boolean> {
+  // No Blob token and no SDK available means Blob is not connected.
+  // (When a store is connected in Vercel, BLOB_READ_WRITE_TOKEN is set.)
+  if (!CFG.blobToken) {
+    const sdk = await blobSdk();
+    if (!sdk) return false;
+    // SDK present but no token: only count as configured if a head call
+    // actually works (Vercel OIDC auth). Any failure means not configured.
+  }
   try {
     await blobRead('__ping__.json');
+    // blobRead returns null both when the file is missing (configured,
+    // store reachable) and when the SDK is missing (not configured) —
+    // distinguish by checking the token/SDK again.
+    if (!CFG.blobToken) {
+      const sdk = await blobSdk();
+      if (!sdk) return false;
+    }
     return true;
   } catch (e: any) {
     // Auth / token errors mean Blob is not connected; a "not found" is handled
